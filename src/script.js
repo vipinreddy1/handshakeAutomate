@@ -1,7 +1,7 @@
-const url = ""//graphql endpoint URL here;
+const url = ""; //graphql endpoint URL here;
 
 // Paste the exact escaped JSON string that appears after `"body":` in your copied request.
-const requestBodyTemplate = "";// paste here;
+const requestBodyTemplate = "";
 const requestOptionsBase = {
   credentials: "include",
   headers: {
@@ -38,7 +38,11 @@ const fetchPage = async ({ first, after }) => {
 };
 
 const PAGE_SIZE = 25;
-const MAX_JOBS_TO_FETCH = 1000;
+const MAX_JOBS_TO_FETCH = 10000;
+const REQUEST_INTERVAL_MS = 2000;
+const HANDSHAKE_ORIGIN = new URL(url).origin;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const toBase64 = (value) => {
   const text = String(value);
@@ -125,6 +129,11 @@ const fetchPaginatedJobs = async ({
     if (collectedJobs.length >= targetCount) {
       break;
     }
+
+    // Rate limit: wait before the next API call.
+    if (page < maxPages - 1) {
+      await sleep(REQUEST_INTERVAL_MS);
+    }
   }
 
   return {
@@ -142,53 +151,220 @@ const stripHtml = (html) =>
 
 const normalize = (value) => String(value ?? "").toLowerCase();
 
-const DEFAULT_AI_SWE_STRATEGY = {
-  titleKeywordsAny: [
-    "software",
-    "engineer",
-    "developer",
-    "machine learning",
-    "artificial intelligence",
-    "ai",
-    "ml",
-    "data science",
-    "full stack",
-    "backend",
-    "frontend",
-    "devops",
-    "llm",
-  ],
-  titleKeywordsAll: [],
-  weightedKeywords: {
-    "software engineer": 8,
-    "software developer": 7,
-    "machine learning": 9,
-    "artificial intelligence": 9,
-    "data engineer": 7,
-    "data scientist": 7,
-    "python": 5,
-    "java": 4,
-    "c++": 4,
-    ".net": 4,
-    "node.js": 4,
-    "typescript": 4,
-    "aws": 3,
-    "nlp": 6,
-    "computer vision": 6,
-    "deep learning": 6,
-  },
-  negativeKeywords: {
-    "recruiter": -5,
-    "sales": -6,
-    "marketing": -6,
-    "accountant": -5,
-    "nurse": -8,
-    "teacher": -5,
-  },
-  minimumScore: 8,
+const hashString = (value) => {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash +=
+      (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
 };
 
-const keywordMatching = (job, strategy = DEFAULT_AI_SWE_STRATEGY) => {
+const dedupeJobsByDescription = (jobs) => {
+  const seenDescriptionHashes = new Set();
+  const uniqueJobs = [];
+
+  for (const job of jobs) {
+    const normalizedDescription = normalize(stripHtml(job?.description));
+
+    if (!normalizedDescription) {
+      uniqueJobs.push(job);
+      continue;
+    }
+
+    const descriptionHash = hashString(normalizedDescription);
+    if (seenDescriptionHashes.has(descriptionHash)) {
+      continue;
+    }
+
+    seenDescriptionHashes.add(descriptionHash);
+    uniqueJobs.push(job);
+  }
+
+  return uniqueJobs;
+};
+
+const buildJobUrl = (jobId) => `${HANDSHAKE_ORIGIN}/job-search/${jobId}`;
+
+const toTimestamp = (value) => {
+  const ts = Date.parse(value ?? "");
+  return Number.isNaN(ts) ? 0 : ts;
+};
+
+const formatDatePosted = (value) => {
+  const ts = toTimestamp(value);
+  if (!ts) return "Unknown";
+  return new Date(ts).toISOString().slice(0, 10);
+};
+
+// Set this to 3 or 4 based on how strict you want matching to be.
+const MIN_MATCHED_KEYWORDS = 4;
+
+// Main keyword list used for naive unweighted matching on title + description + industry + locations.
+const MATCH_KEYWORDS = [
+  "applied ai",
+  "generative ai",
+  "llm",
+  "rag",
+  "retrieval augmented generation",
+  "langchain",
+  "langgraph",
+  "prompt engineering",
+  "vector search",
+  "vector database",
+  "embedding",
+  "embeddings",
+  "chroma",
+  "chromadb",
+  "openai",
+  "gemini",
+  "codex",
+  "claude code",
+  "python",
+  "django",
+  "django rest framework",
+  "fastapi",
+  "java",
+  "spring boot",
+  ".net",
+  ".net core",
+  "c#",
+  "node",
+  "node.js",
+  "typescript",
+  "javascript",
+  "react",
+  "react.js",
+  "redux",
+  "tanstack query",
+  "react query",
+  "rest api",
+  "microservices",
+  "api integration",
+  "sqlalchemy",
+  "backend",
+  "frontend",
+  "quality assurance",
+  "qa engineer",
+  "qa automation",
+  "test automation",
+  "integration testing",
+  "unit testing",
+  "regression testing",
+  "e2e testing",
+  "jest",
+  "pytest",
+  "react testing library",
+  "junit",
+  "mockito",
+  "tdd",
+  "sdet",
+  "ci/cd",
+  "jenkins",
+  "docker",
+  "github actions",
+  "aws",
+  "aws ec2",
+  "aws s3",
+  "aws lambda",
+  "aws cognito",
+  "aws iam",
+  "cloudwatch",
+  "azure",
+  "linux",
+  "sql",
+  "postgresql",
+  "mysql",
+  "mongodb",
+  "nosql",
+  "redis",
+  "cybersecurity",
+  "security engineer",
+  "application security",
+  "vulnerability",
+  "xss",
+  "sql injection",
+  "input validation",
+  "html sanitization",
+  "secrets manager",
+  "wireshark",
+  "burp suite",
+  "network security",
+  "oauth",
+  "authentication",
+  "authorization",
+];
+
+// Separate title-only matching. If title matches, job is included even if score < MIN_MATCHED_KEYWORDS.
+const TITLE_MATCH_KEYWORDS = [
+  "ai engineer",
+  "applied ai engineer",
+  "ai intern",
+  "applied ai intern",
+  "generative ai intern",
+  "llm intern",
+  "software engineer",
+  "software developer",
+  "software engineer intern",
+  "software developer intern",
+  "full stack intern",
+  "python developer",
+  "python intern",
+  "python developer intern",
+  "java developer",
+  "java intern",
+  "java developer intern",
+  ".net developer",
+  ".net intern",
+  ".net developer intern",
+  "node.js developer",
+  "node intern",
+  "node.js intern",
+  "node.js developer intern",
+  "backend engineer",
+  "backend intern",
+  "frontend engineer",
+  "frontend intern",
+  "full stack engineer",
+  "full stack engineer intern",
+  "backend engineer intern",
+  "frontend engineer intern",
+  "web developer intern",
+  "quality assurance engineer",
+  "qa engineer",
+  "qa automation engineer",
+  "qa analyst",
+  "quality assurance analyst",
+  "test analyst",
+  "quality assurance intern",
+  "qa intern",
+  "qa automation intern",
+  "qa analyst intern",
+  "quality assurance analyst intern",
+  "test analyst intern",
+  "sdet intern",
+  "test engineer intern",
+  "sdet",
+  "test engineer",
+  "cybersecurity engineer",
+  "security engineer",
+  "application security engineer",
+  "cybersecurity intern",
+  "security intern",
+  "application security intern",
+  "cybersecurity engineer intern",
+  "security engineer intern",
+  "application security engineer intern",
+];
+
+const DEFAULT_NAIVE_KEYWORD_STRATEGY = {
+  minMatchedKeywords: MIN_MATCHED_KEYWORDS,
+  keywords: MATCH_KEYWORDS,
+  titleKeywords: TITLE_MATCH_KEYWORDS,
+};
+
+const keywordMatching = (job, strategy = DEFAULT_NAIVE_KEYWORD_STRATEGY) => {
   const title = normalize(job?.title);
   const description = normalize(stripHtml(job?.description));
   const industry = normalize(job?.employer?.industry?.name);
@@ -199,76 +375,65 @@ const keywordMatching = (job, strategy = DEFAULT_AI_SWE_STRATEGY) => {
   );
   const fullText = [title, description, industry, locations].join(" ");
 
-  const titleMatchesAny =
-    strategy.titleKeywordsAny.length === 0 ||
-    strategy.titleKeywordsAny.some((keyword) =>
-      title.includes(normalize(keyword)),
-    );
-  const titleMatchesAll =
-    strategy.titleKeywordsAll.length === 0 ||
-    strategy.titleKeywordsAll.every((keyword) =>
-      title.includes(normalize(keyword)),
-    );
-  const titleMatch = titleMatchesAny && titleMatchesAll;
+  const uniqueKeywords = Array.from(
+    new Set((strategy.keywords ?? []).map((keyword) => String(keyword).trim())),
+  ).filter(Boolean);
+  const uniqueTitleKeywords = Array.from(
+    new Set(
+      (strategy.titleKeywords ?? []).map((keyword) => String(keyword).trim()),
+    ),
+  ).filter(Boolean);
 
-  if (!titleMatch) {
-    return {
-      isMatch: false,
-      score: 0,
-      titleMatch: false,
-      matchedKeywords: [],
-      rejectedKeywords: [],
-    };
-  }
+  const matchedKeywords = uniqueKeywords.filter((keyword) =>
+    fullText.includes(normalize(keyword)),
+  );
+  const titleMatchedKeywords = uniqueTitleKeywords.filter((keyword) =>
+    title.includes(normalize(keyword)),
+  );
 
-  let score = 0;
-  const matchedKeywords = [];
-  const rejectedKeywords = [];
-
-  for (const [keyword, weight] of Object.entries(strategy.weightedKeywords)) {
-    if (fullText.includes(normalize(keyword))) {
-      score += weight;
-      matchedKeywords.push(keyword);
-    }
-  }
-
-  for (const [keyword, penalty] of Object.entries(strategy.negativeKeywords)) {
-    if (fullText.includes(normalize(keyword))) {
-      score += penalty;
-      rejectedKeywords.push(keyword);
-    }
-  }
-
-  const isMatch = score >= strategy.minimumScore;
+  const score = matchedKeywords.length;
+  const hasTitleMatch = titleMatchedKeywords.length > 0;
+  const isMatch = hasTitleMatch || score >= strategy.minMatchedKeywords;
 
   return {
     isMatch,
+    hasTitleMatch,
     score,
-    titleMatch,
+    titleMatchedKeywords,
     matchedKeywords,
-    rejectedKeywords,
   };
 };
 
 const { jobs, firstPagePayload, totalCount } = await fetchPaginatedJobs();
+const uniqueJobs = dedupeJobsByDescription(jobs);
 const schema = extractSchema(firstPagePayload ?? {});
-const evaluations = jobs.map((job) => ({
+const evaluations = uniqueJobs.map((job) => ({
   job,
   match: keywordMatching(job),
 }));
 const filteredJobs = evaluations
   .filter((entry) => entry.match.isMatch)
-  .sort((a, b) => b.match.score - a.match.score)
+  // Default sort: newest posted jobs first.
+  .sort((a, b) => {
+    const postedDiff =
+      toTimestamp(b.job?.applyStart) - toTimestamp(a.job?.applyStart);
+    if (postedDiff !== 0) return postedDiff;
+    return b.match.score - a.match.score;
+  })
   .map((entry) => ({
-    id: entry.job.id,
+    jobUrl: buildJobUrl(entry.job.id),
     title: entry.job.title,
     employer: entry.job?.employer?.name ?? "Unknown",
+    datePosted: formatDatePosted(entry.job?.applyStart),
+    titleMatch: entry.match.hasTitleMatch,
     score: entry.match.score,
-    matchedKeywords: entry.match.matchedKeywords,
+    titleMatchedKeywords: entry.match.titleMatchedKeywords.join(", "),
+    matchedKeywords: entry.match.matchedKeywords.join(", "),
   }));
 
 console.log("Schema:", schema);
 console.log("API totalCount:", totalCount ?? "Unknown");
 console.log("Total jobs:", jobs.length);
-console.log("AI/SWE matches:", filteredJobs.length);
+console.log("Unique jobs after description de-dupe:", uniqueJobs.length);
+console.log("Keyword matches:", filteredJobs.length);
 console.table(filteredJobs);
